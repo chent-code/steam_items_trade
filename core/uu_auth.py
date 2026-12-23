@@ -6,15 +6,110 @@
   2. SendSignInSmsCode 请求体含 Area:86 与 Code:""
   3. deviceToken 全程一致(DeviceToken=DeviceId=Sessionid)
 """
+import base64
 import json
 import random
 import time
+from datetime import datetime
 
-import json
 import os
 import requests
 
 BASE = "https://api.youpin898.com"
+
+
+class UUTokenExpired(RuntimeError):
+    """UUYP 登录令牌过期/被服务端判失效(code 84101)。"""
+
+
+def token_payload(token):
+    """解析 UUYP 网页/App JWT 的 payload(不验签);失败返回 {}。"""
+    try:
+        parts = (token or "").strip().split(".")
+        if len(parts) != 3:
+            return {}
+        p = parts[1] + "=" * (-len(parts[1]) % 4)
+        d = json.loads(base64.urlsafe_b64decode(p))
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa
+        return {}
+
+
+def token_exp(token):
+    try:
+        return int(token_payload(token).get("exp") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def token_exp_text(token):
+    exp = token_exp(token)
+    return datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M:%S") if exp else "未知"
+
+
+def token_expired(token, margin=0):
+    exp = token_exp(token)
+    return bool(exp and exp <= time.time() + margin)
+
+
+def read_chrome_uu_token(profile=None):
+    """从本机 Chrome cookie 库读取 UUYP 网页登录写入的 uu_token;失败返回 ''。"""
+    try:
+        from chrome_cookies import read_chrome_cookies
+        cookies = read_chrome_cookies(profile=profile, names=("uu_token",),
+                                      host_like="youpin898")
+    except Exception:  # noqa
+        return ""
+    if not cookies:
+        return ""
+    c = max(cookies, key=lambda x: x.get("expires_utc") or 0)
+    return (c.get("value") or "").strip()
+
+
+def validate_token(token, device_token=""):
+    """只读调用 getUserInfo 校验 token → (ok, err)"""
+    token = (token or "").strip()
+    if not token:
+        return False, "token 为空"
+    if token_expired(token):
+        return False, "token 已过期"
+    headers = generate_headers(device_token or rand(32), token)
+    try:
+        r = requests.get(BASE + "/api/user/Account/getUserInfo",
+                         headers=headers, timeout=20)
+        j = r.json()
+        if not isinstance(j, dict):
+            return False, "响应非 JSON 对象"
+        code = j.get("Code", j.get("code"))
+        if str(code) == "84101":
+            return False, "登录信息已失效(84101)"
+        d = j.get("Data") or j.get("data") or {}
+        if code in (0, "0", 200, "200") and (d.get("UserId") or d.get("userId")):
+            return True, ""
+        return False, f"code={code} msg={str(j.get('Msg') or j.get('msg'))[:60]}"
+    except Exception as e:  # noqa
+        return False, f"{type(e).__name__}: {str(e)[:60]}"
+
+
+def sync_token_from_chrome(cfg, profile=None, log=None):
+    """Chrome cookie 里有与配置不同的有效 uu_token 时更新 cfg(不落盘)。
+    返回 True=cfg 已被更新。"""
+    profile = profile or cfg.get("uu_chrome_profile") or None
+    token = read_chrome_uu_token(profile)
+    if not token or token == cfg.get("uu_token"):
+        return False
+    exp = token_exp(token)
+    if exp and exp <= time.time():
+        return False
+    ok, err = validate_token(token, cfg.get("uu_device_token", ""))
+    if not ok:
+        if log:
+            log(f"[uu] Chrome 中的 UUYP 令牌校验失败: {err}")
+        return False
+    cfg["uu_token"] = token
+    if log:
+        log(f"[uu] 已从 Chrome 自动导入新 UUYP token(过期 {token_exp_text(token)})")
+    return True
 
 
 def rand(n, upper=False):
@@ -55,6 +150,7 @@ class UUClient:
 
     def __init__(self, token, device_token):
         self.token = token
+        self.token_exp = token_exp(token)
         self.dt = device_token
         self.s = requests.Session()
         self.s.headers.update(generate_headers(device_token, token))
@@ -66,6 +162,10 @@ class UUClient:
             raise RuntimeError(f"token 校验失败: {info}")
 
     def call(self, method, path, data=None):
+        # 本地先按 JWT exp 提前停手(留 30s 余量),避免过期后继续发请求
+        if self.token_exp and time.time() >= self.token_exp - 30:
+            raise UUTokenExpired(
+                f"UUYP 令牌已于 {token_exp_text(self.token)} 过期，请网页重新登录")
         url = BASE + path
         for attempt in range(3):
             r = self.s.request(method, url, json=data, timeout=30)
@@ -75,7 +175,11 @@ class UUClient:
                 time.sleep(wait)
                 continue
             r.raise_for_status()
-            return r.json()
+            j = r.json()
+            if isinstance(j, dict) and str(j.get("Code", j.get("code"))) == "84101":
+                raise UUTokenExpired(
+                    f"UUYP 令牌已失效(84101): {j.get('Msg') or j.get('msg') or ''}")
+            return j
         raise RuntimeError(f"429 持续,重试 2 次仍未成功: {path}")
 
     def inventory(self, refresh=False):
@@ -115,6 +219,8 @@ class UUClient:
                                "offer_id": ov.get("tradeOfferId") or ov.get("steamTradeOfferId"),
                                "status": "待发货",
                                "buyer_uid": None}
+        except UUTokenExpired:
+            raise
         except Exception as e:  # noqa
             print(f"[uu] 待发货通道A失败: {str(e)[:60]}")
         # 通道 B: 全量订单客户端过滤(pageSize 上限 20,超限返回空!)
@@ -142,6 +248,8 @@ class UUClient:
                                "offer_id": o.get("tradeOfferId"),
                                "status": st_txt or "待发货",
                                "buyer_uid": str(o.get("buyerUserId") or "")}
+        except UUTokenExpired:
+            raise
         except Exception as e:  # noqa
             print(f"[uu] 待发货通道B失败: {str(e)[:60]}")
         if debug_dir:
@@ -251,6 +359,55 @@ class UUClient:
             page += 1
             time.sleep(1)
         return costs_name, costs_asset
+
+    # ---------------------------------------------------------- 求购 / 发货
+    def publish_purchase_order(self, template_id, template_hash_name, commodity_name,
+                               purchase_price, purchase_num):
+        """发布 UUYP 求购单(最低价/0.1 倍数由服务端校验)。返回原始响应 JSON。"""
+        amount = round(float(purchase_price) * int(purchase_num), 2)
+        payload = {
+            "templateId": int(template_id),
+            "templateHashName": template_hash_name,
+            "commodityName": commodity_name,
+            "purchasePrice": purchase_price,
+            "purchaseNum": int(purchase_num),
+            "needPaymentAmount": amount,
+            "totalAmount": amount,
+            "incrementServiceCode": [1001],
+            "priceDifference": 0,
+            "discountAmount": 0,
+            "payConfirmFlag": False,
+            "repeatOrderCancelFlag": False,
+        }
+        return self.call("POST", "/api/youpin/bff/trade/purchase/order/savePurchaseOrder",
+                         data=payload)
+
+    def delete_purchase_order(self, order_nos):
+        """撤销求购单(支持单个 orderNo 或列表)。"""
+        if isinstance(order_nos, (str, int)):
+            order_nos = [order_nos]
+        return self.call("POST",
+                         "/api/youpin/bff/trade/purchase/order/deletePurchaseOrder",
+                         data={"orderNoList": [str(x) for x in order_nos]})
+
+    def search_purchase_order_list(self, page_index=1, page_size=40, status=20):
+        return self.call("POST",
+                         "/api/youpin/bff/trade/purchase/order/searchPurchaseOrderList",
+                         data={"pageIndex": page_index, "pageSize": page_size,
+                               "status": status})
+
+    def send_offer(self, order_no):
+        """卖家发起订单:让 UUYP 代发 Steam 交易报价 → (ok, msg)"""
+        rsp = self.call("PUT",
+                        "/api/youpin/bff/trade/v1/order/sell/delivery/send-offer",
+                        data={"orderNo": order_no, "Sessionid": self.dt})
+        ok = str(rsp.get("code", rsp.get("Code"))) in ("0", "200")
+        return ok, rsp.get("msg") or rsp.get("Msg") or ""
+
+    def get_offer_status(self, order_no):
+        return self.call("POST",
+                         "/api/youpin/bff/trade/v1/order/sell/delivery/get-offer-status",
+                         data={"orderNo": order_no, "Sessionid": self.dt})
 
 
 def sms_up_config(device_token):

@@ -15,7 +15,8 @@ steam_items_trade/
 │   ├── paths.py           #   运行时路径唯一来源(data/config/logs/reports)
 │   ├── uu_auth.py         #   UUYP 客户端:登录/风控指纹/API 封装
 │   ├── watcher_inv.py     #   10 分钟调度:卖侧决策 + 待发货 + 收购扫描推送入口
-│   └── auto_buy_test.py   #   收购扫描:发现/验证/成交价/独立运行入口
+│   ├── auto_buy_test.py   #   收购扫描:发现/验证/成交价/独立运行入口
+│   └── steam_session.py   #   Steam 会话:双令牌续期/代理/账号角色隔离(price/trade)
 ├── scripts/
 │   ├── windows/           # Windows 专用:启动/扫描 bat + scheduler.ps1 与 stop/start/status 开关
 │   └── linux/             # Linux 专用:启动/扫描 sh + scheduler.sh 开关 + crontab 示例 + 部署脚本
@@ -45,7 +46,7 @@ steam_items_trade/
 ```
 1. 安装 Python 3.10+ 并 pip install -r requirements.txt
 2. copy config\config.example.json data\config.json  → 填入真实 token/uid
-3. cookie 放 data\steam_cookie.txt 与 data\buff_cookie.txt
+3. cookie 放 data\steam_cookie.txt（交易主账号）、data\steam_cookie_price.txt（价格观测备用账号，未建时先回落主账号）与 data\buff_cookie.txt（BUFF 完整 Cookie 头，可用 `tools/probes/buff_cookie_from_chrome.py` 提取）
 4. 手动试跑(双击,窗口停留 + 微信回执): scripts\windows\UUYP_auto.bat
    收购扫描(双击,停留):               scripts\windows\UUYP_buy_scan.bat
 5. 建计划任务(每 10 分钟)——务必用 _task 版(不弹窗、不 pause):
@@ -86,7 +87,7 @@ steam_items_trade/
 
 ```
 1. ./scripts/linux/setup_linux.sh        # 建 venv + 依赖 + data/ 骨架
-2. 编辑 data/config.json,放入两个 cookie 文件
+2. 编辑 data/config.json,放入 cookie 文件（UUYP/BUFF；Steam 交易主账号 data/steam_cookie.txt 与价格观测备用账号 data/steam_cookie_price.txt 分离）
 3. 手动试跑: ./scripts/linux/uuyp_buy_scan.sh
 4. crontab -e,参照 scripts/linux/crontab.example 配置每 10 分钟调度
 ```
@@ -95,7 +96,8 @@ steam_items_trade/
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `uu_token` / `uu_device_token` | 必填 | UUYP 登录凭证 |
+| `uu_token` / `uu_device_token` | 必填 | UUYP 登录凭证（`uu_token` 约 10 天过期，Chrome 网页重新登录后 watcher 自动导入） |
+| `uu_chrome_profile` | 空 | 非默认 Chrome profile 目录（默认 `~/.config/google-chrome/Default`） |
 | `csqaq_token` | 必填 | csqaq 数据服务(买侧发现层) |
 | `wxpusher.app_token` / `uid` | 必填 | 微信推送 |
 | `ratio_max` | 0.70 | 买入过滤:场地卖一 ÷ (Steam卖一×0.8696) |
@@ -119,6 +121,65 @@ steam_items_trade/
 | `spike_base_days` | 30 | 尖峰近基线窗口(8~30日前) |
 | `signal_filter_enable` / `signal_filter_max` | true / 0.75 | 修正比值超限是否剔除 |
 | `spike_guard` | reprice | reprice / filter(尖峰全剔) / warn(只标) |
+| `steam_proxy` | 空 | Steam 出网代理，如 `socks5h://127.0.0.1:10808`；也可用环境变量 `STEAM_PROXY`。没有 PySocks 时 Steam 请求自动走系统 `curl` |
+
+## Steam 会话自动续期与账号分离
+
+价格观测与 Steam 交易使用**两个独立账号 / 两套 cookie 文件**，按角色隔离，互不串用：
+
+| 角色 | 用途 | cookie 文件 | sessionid | 元数据 |
+|---|---|---|---|---|
+| `trade`（默认） | Steam 交易主账号（接/发报价、确认等，Phase A） | `data/steam_cookie.txt` | `data/steam_sessionid.txt` | `data/steam_auth.json` |
+| `price` | 价格观测备用账号（调 pricehistory，算成交价7） | `data/steam_cookie_price.txt` | `data/steam_sessionid_price.txt` | `data/steam_auth_price.json` |
+
+- 代码入口：`core/steam_session.py` 的 `ensure_session(cfg, role=...)` / `http_get(..., role=...)`；价格观测调用（买侧成交价7、出口评估、转 Steam 提醒）固定使用 `role="price"`，未来交易自动化使用 `role="trade"`。
+- `price` 文件尚未建立时兼容旧单账号部署：价格观测运行时回落读/写 `data/steam_cookie.txt`（日志提示一次，不会复制出重复文件）；建立 `data/steam_cookie_price.txt` 后自动完全隔离。
+- Steam `priceoverview`（实时卖一 `steam_real_ask`）是匿名接口，不需要 Steam 登录账号，只受 `steam_proxy` 影响；需要账号的是 `pricehistory`。
+
+两个 cookie 文件均为两行制：
+
+- 第 1 行 `steamLoginSecure` = `<steamid>||<access token>`，约 **24h** 过期；
+- 第 2 行 `steamRefresh_steam` = `<steamid>||<refresh token>`，约 **200 天** 过期。
+
+`core/steam_session.py` 会在每次 Steam 调用前检查对应角色 access token 剩余寿命，**不足 6 小时自动用第 2 行换新第 1 行并回写该角色的文件**（`ajaxrefresh → settoken`），不需要 cron，也不需要每天重抓 cookie。两套角色各自独立续期、独立错误状态。refresh token 本身约 200 天有效；可用 `python tools/probes/steam_refresh_cookie.py --role price --check` 查看剩余时间，临近过期（<30 天）会提示重新提取。
+
+首次获取/重新提取（`--role price` 写备用观测账号，`--role trade`/省略写交易主账号）：
+
+- Chrome 已登录对应账号：`python tools/probes/steam_cookie_from_chrome.py --role price --profile <对应 Chrome profile>`（Linux，读 Chrome cookie 库 + keyring）
+- 没有现成会话：`python tools/probes/steam_qr_login.py --role price`（扫码登录后自动落盘；浏览器 profile 按角色分开，避免账号串用）
+- 手动兜底：F12 → Network → `finalizelogin` 的 `Set-Cookie`，或 `login.steampowered.com` 的 `steamRefresh_steam`，按两行制写入对应文件
+
+代理：本机 Chrome 走 SOCKS5 时，在 `data/config.json` 加 `"steam_proxy": "socks5h://127.0.0.1:10808"`（或环境变量 `STEAM_PROXY`）。SOCKS 需要 PySocks；没有时 `steam_session` 自动回退系统 `curl`。
+
+## Steam 半自动交易（Phase A，无需 mafile）
+
+`core/steam_trade.py` 使用交易主账号 Web 会话自动接/发报价；Steam 要求手机确认时通过 WxPusher 推送「Steam 报价待手机确认（接受/发送报价）」，人工在手机 App 点确认即可。
+
+- 接受报价：UUYP 待发货订单带 `offer_id` 时，`check_deliver` 会自动调用 `accept_trade_offer`；确认开关 `steam_auto_accept` 默认跟随 `notify_only`（观察模式不自动动资产），显式设 `"steam_auto_accept": true` 可单独开启
+- 发送报价：`send_trade_offer(partner_steamid, token, asset_ids, cfg, ...)` 已实现（`token` 来自买家交易链接）；待接入 UUYP/BUFF 卖家发起订单的买家交易链接来源
+- 只依赖现有会话 + `sessionid`，不需要 `identity_secret`；HTTP 走 `steam_session.http_post`（SOCKS 无 PySocks 时自动回退 curl）
+
+## UUYP 令牌自动导入（约 10 天有效）
+
+UUYP 网页登录（`https://www.youpin898.com/`）后会把 10 天有效的 JWT 写入 Chrome cookie `uu_token`，服务端没有 refresh 接口，到期后需要重新网页登录一次。
+
+- watcher 每轮启动会自动从 Chrome（默认 `~/.config/google-chrome/Default`，可用配置 `uu_chrome_profile` 指定其他 profile 目录）读取 `uu_token`；与 `data/config.json` 不同、未过期且 `getUserInfo` 校验通过时自动写回配置，无需手动复制 token。
+- 剩余不足 24 小时：复用 WxPusher 推送「UUYP 令牌即将过期」一次。
+- 已过期或接口返回 `84101`：推送「UUYP 令牌已失效」一次，并**暂停本轮 UUYP 操作**（`UUClient` 也会在本地按 JWT exp 提前 30s 停手；重新网页登录后下一轮自动恢复）。
+- 手动立即导入/检查：`python tools/probes/uu_token_from_chrome.py [--no-write] [--profile <Chrome profile 目录>]`
+- Chrome 登录后 cookie 可能延迟几秒落盘；若 watcher 仍未导入，可先用上面的 probe 确认。
+
+## BUFF 登录态（完整 Cookie 头）
+
+`data/buff_cookie.txt` 保存从 Chrome 提取的完整 Cookie 头（单行）：
+
+```
+session=...; csrf_token=...; Device-Id=...; remember_me=...; ...
+```
+
+- 完整头同时覆盖只读行情与后续交易接口需要的 `session` / `csrf_token` / `Device-Id` 等风控 cookie；旧版只存裸 `session` 值的文件仍兼容
+- 提取/校验/写入：`python tools/probes/buff_cookie_from_chrome.py [--no-write] [--profile <Chrome profile 目录>]`（Chrome 需已登录 `https://buff.163.com/`；脚本不打印 cookie 原文）
+- API 入口使用 `https://buff.163.com/api/...`（`api.buff.163.com` 本机 DNS 不可达）；成功响应为 `code: "OK"`
 
 ## 核心口径
 
@@ -153,7 +214,7 @@ steam_items_trade/
 | UUYP 全部接口 | api.youpin898.com | **分页 pageSize 上限 20**（传大会静默返回空）；实时挂单簿限频时静默返回空（已加缓存/退避） |
 | Steam pricehistory | steamcommunity.com | 需 cookie，429 退避，每轮限量 |
 | Steam priceoverview | steamcommunity.com | 无需登录，30 分钟缓存 |
-| BUFF sell_order | api.buff.163.com | 需 session cookie，2s 间隔 |
+| BUFF sell_order / buy_order / goods | buff.163.com/api（`api.buff.163.com` 本机不可达） | 需 session cookie，2s 间隔 |
 | csqaq | api.csqaq.com | IP 绑定制（30s 限速），只用于买侧发现层 |
 
 **全局熔断（防止单轮被拖死）**：Steam pricehistory 撞 429 后只退避一次，仍限则 5 分钟内本轮剩余商品全部跳过；BUFF 域名不可达时同样熔断 5 分钟（否则每件 20s 超时 ×7 件 + 每件 429 退避 120s，会撞上计划任务 15 分钟执行时限，日志停在中间、后续轮次全部被 IgnoreNew 挡掉）。熔断期回退 csqaq 快照 / 成交价留空，不阻断主流程。
@@ -181,7 +242,7 @@ steam_items_trade/
 
 1. **Phase A**：Steam 侧自动化（接报价/发报价/手机确认自动化/发货前自动撤 Steam 卖单）——蓝图见 `docs/research/Steam侧发货自动化调研` 与 `docs/reference/steampy`；**所需凭据与获取方式见 `docs/CREDENTIALS.md`**
 2. **出口评估自动化**：目前三场地比较是推送+人工执行；后续接 BUFF 挂单/砸单 API（cookie 已具备），Steam 端依赖 Phase A
-3. **Steam cookie 双令牌自动续期**（steamRefresh 或 store 域长令牌，探索中）
+3. ~~**Steam cookie 双令牌自动续期**~~（已实现：`core/steam_session.py`，并支持 price/trade 双账号角色隔离）
 4. **个人成交数据回归**：记录每次买入的实际脱手天数，回校 min_turnover / min_bid_ask / spread_warn / hold_weeks
 5. **BUFF 自动购买**（需 Steam 确认联动，依赖 Phase A/B）
 6. `tests/` 单测补齐：口径计算、形态分类、流动性过滤、出口评估锚点、趋势信号(Theil-Sen/尖峰)

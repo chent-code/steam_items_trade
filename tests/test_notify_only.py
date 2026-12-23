@@ -4,14 +4,18 @@ import sys
 import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "core"))
 import watcher_inv as wi
+import auto_buy_test as abt
 
 cap, writes = [], []
 wi.notify = lambda cfg, t, c: cap.append((t, c))
 wi.save_state = lambda *a, **k: None
-wi.steam_real_ask = lambda name: 30.0        # 免网络
+wi.steam_real_ask = lambda name, cfg=None: 30.0        # 免网络
 wi.yyyp_bid = lambda cfg, gid: 8.0           # 免网络
 wi.exit_check = lambda *a, **k: []           # 出口评估本身只提醒,单测里跳过
 wi.http_json = lambda *a, **k: {"data": {}}  # 免网络
+# cmd_auto 内部会 from auto_buy_test import steam_cookie/steam_pricehistory
+abt.steam_cookie = lambda cfg, role=None: "fake-cookie"
+abt.steam_pricehistory = lambda cookie, name, cfg=None, role=None: None
 
 cfg = {"accept_ratio": 0.75, "delist_ratio": 0.70, "satisfy_ratio": 0.70,
        "sell_fee": 0.01, "net_multiplier": 0.8696, "undercut_pct": 1.0,

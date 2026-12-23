@@ -13,11 +13,9 @@
   python auto_buy_test.py scan --mode qiugou --yes   # 确认后挂求购单
 """
 import argparse
-import base64
 import csv
 import json
 import os
-import re
 import sys
 import time
 from datetime import datetime
@@ -26,13 +24,18 @@ import statistics
 import requests
 from urllib.parse import quote
 
-from uu_auth import UUClient
-from watcher_inv import dwidth, trunc, fmt_table
+from uu_auth import UUClient, UUTokenExpired
+from watcher_inv import (dwidth, trunc, fmt_table,
+                         sync_uu_token_from_chrome, check_uu_token,
+                         alert_uu_token_invalid)
 from paths import DATA_DIR, REPORT_DIR, LOG_DIR, CONFIG_FILE
+import steam_session
 
 HERE = DATA_DIR  # 运行时数据基准:repo/data/(cookie/state 等沿用 HERE 拼接)
 CFG = CONFIG_FILE
 CSQAQ = "https://api.csqaq.com/api/v1"
+# BUFF 行情入口:api.buff.163.com 在本机 DNS 不可达,主域 /api 等价且可直连
+BUFF_API = "https://buff.163.com/api"
 NET = 0.8696
 
 
@@ -307,6 +310,8 @@ def verify_fresh(uu, cand, cfg):
         r = uu.call("POST", "/api/homepage/es/commodity/GetCsGoPagedList",
                     data={"listSortType": 1, "sortType": 1, "gameId": "730",
                           "pageIndex": 1, "pageSize": 20, "templateId": tid})
+    except UUTokenExpired:
+        raise
     except Exception as e:  # noqa
         print(f"  验证异常 {cand['name'][:36]}: {str(e)[:80]}")
         return False, None, None, 0
@@ -334,52 +339,83 @@ def verify_fresh(uu, cand, cfg):
     return ok, fresh_ask, fresh_ratio, qty
 
 
-def steam_cookie(cfg):
-    """读取 Steam cookie(steam_cookie.txt 两行制):
-    第 1 行 = steamLoginSecure(短效 24h 访问令牌,steamcommunity 域)
-    第 2 行 = steamRefresh_steam(长效 ~200天 刷新令牌,login.steampowered.com 域)
-    兼容旧行格式(仅 1 行)与完整 Cookie 头粘贴;返回第 1 行"""
-    txt_p = os.path.join(HERE, "steam_cookie.txt")
-    raw = ""
-    if os.path.exists(txt_p):
-        with open(txt_p, encoding="utf-8") as f:
-            raw = f.read().strip()
-    raw = raw or cfg.get("steam_cookie", "")
-    if not raw:
+def steam_cookie(cfg, role=steam_session.ROLE_PRICE):
+    """读取 Steam cookie 并按需续期(两行制),默认用备用观测账号(role=price):
+    - price: data/steam_cookie_price.txt(价格观测专用;文件不存在时暂回落主账号)
+    - trade: data/steam_cookie.txt(交易主账号,未来 Steam 交易自动化用)
+    第 1 行 = steamLoginSecure(短效 ~24h 访问令牌)
+    第 2 行 = steamRefresh_steam(~200 天刷新令牌)
+    剩余不足 6h 时自动用第 2 行换新第 1 行(steam_session.ensure_session)。
+    兼容旧行格式、完整 Cookie 头粘贴、config 里的 steam_cookie / steam_price_cookie 字符串。"""
+    st = _STEAM_COOKIE[role]
+    # 文件不存在时,允许从 config 的 steam_cookie(或 steam_price_cookie)字段兜底
+    access, refresh = steam_session.load_cookies(role)
+    if not access and not refresh:
+        key = ("steam_price_cookie" if role == steam_session.ROLE_PRICE
+               else "steam_cookie")
+        raw = (cfg.get(key) or "").strip()
+        explicit = bool(raw)
+        if not raw and role == steam_session.ROLE_PRICE:
+            raw = (cfg.get("steam_cookie") or "").strip()  # 旧单账号配置兼容
+        if raw:
+            lines = [l.strip() for l in raw.splitlines() if l.strip()]
+            if lines:
+                access = lines[0]
+                refresh = lines[1] if len(lines) > 1 else ""
+                if explicit:
+                    path = steam_session.cookie_file(role)
+                elif role == steam_session.ROLE_PRICE:
+                    # 旧单账号配置:价格观测沿用主账号文件
+                    path = steam_session.cookie_file(steam_session.ROLE_TRADE)
+                else:
+                    path = None
+                steam_session.save_cookies(access, refresh, role=role, path=path)
+    if not access and not refresh:
         return ""
-    lines = [l.strip() for l in raw.splitlines() if l.strip()]
-    access = lines[0] if lines else ""
-    refresh = lines[1] if len(lines) > 1 else ""
-    if "steamLoginSecure=" in access:
-        for part in access.split(";"):
-            part = part.strip()
-            if part.startswith("steamLoginSecure="):
-                access = part.split("=", 1)[1]
-                break
-    _STEAM_COOKIE["v"] = access or _STEAM_COOKIE["v"]
-    _STEAM_COOKIE["refresh"] = refresh or _STEAM_COOKIE["refresh"]
-    _STEAM_COOKIE["exp"] = _steam_decode_exp(_STEAM_COOKIE["v"])
+
+    if (role == steam_session.ROLE_PRICE
+            and steam_session.using_legacy_fallback(role)
+            and not st.get("fallback_noted")):
+        st["fallback_noted"] = True
+        log("[steam] 未发现 data/steam_cookie_price.txt,价格观测暂用主账号;"
+            "配置备用观测账号后自动切换")
+
+    access = steam_session.ensure_session(cfg, role=role)
+    access, refresh = steam_session.load_cookies(role)
+    st["v"] = access
+    st["refresh"] = refresh
+    st["exp"] = steam_session.jwt_exp(access)
+    expired = bool(access and st["exp"] < time.time())
+    st["expired"] = expired and bool(steam_session.last_error(role))
+    err = steam_session.last_error(role)
+    if err and err != st.get("last_err"):
+        log(f"[steam] 续期状态: {err}")
+        st["last_err"] = err
+    elif not err:
+        st.pop("last_err", None)
     return access
 
 
 def _steam_decode_exp(jwt_value):
     """解出 steamLoginSecure JWT 的 exp 时间戳,失败返回 0"""
-    try:
-        jwt = (jwt_value.split("%7C%7C", 1)[1] if "%7C%7C" in jwt_value
-               else jwt_value.split("||", 1)[1])
-        p = jwt.split(".")[1]
-        p += "=" * (-len(p) % 4)
-        return int(json.loads(base64.urlsafe_b64decode(p)).get("exp", 0))
-    except Exception:  # noqa
-        return 0
+    return steam_session.jwt_exp(jwt_value)
 
 
-_STEAM_COOKIE = {"v": None, "refresh": None, "exp": 0, "expired": False}
+def _new_cookie_state():
+    return {"v": None, "refresh": None, "exp": 0, "expired": False}
+
+
+_STEAM_COOKIE = {r: _new_cookie_state() for r in steam_session.ROLES}
 _STEAM_429 = {"until": 0.0}  # 全局 429 熔断:撞到限频后 5 分钟内不再逐件重试(防每轮耗时爆炸)
 _STEAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 _BUFF_COOKIE = {"v": None}
 _BUFF_FAIL = {"until": 0.0}  # BUFF 域名不可达时全局熔断 5 分钟,避免每轮 7×20s 超时拖死调度
+
+
+def _buff_ok(d):
+    """BUFF 接口成功:新返回 code="OK",兼容旧版 200/0"""
+    return isinstance(d, dict) and str(d.get("code")) in ("200", "OK", "0")
 
 
 def buff_down():
@@ -394,8 +430,28 @@ def buff_trip(reason):
     _BUFF_FAIL["until"] = time.time() + 300
 
 
+def _buff_cookie_header(raw):
+    """把 buff_cookie 文本规整成可直接放入 headers['Cookie'] 的字符串。
+    支持完整 Cookie 头(多 cookie,含 csrf_token/Device-Id/remember_me 等)
+    与旧版裸 session 值。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    if "\n" in raw:
+        raw = "; ".join(l.strip() for l in raw.splitlines() if l.strip())
+    if raw.lower().startswith("cookie:"):
+        raw = raw.split(":", 1)[1].strip()
+    # 完整 Cookie 头(含多个 name=value)保留全部;否则视为旧版裸 session 值
+    if raw.startswith("session=") or ";" in raw:
+        parts = [p.strip().rstrip(";") for p in raw.split(";") if p.strip()]
+        return "; ".join(parts)
+    return "session=" + raw
+
+
 def buff_session(cfg):
-    """BUFF 登录态(buff_cookie.txt,session 值或完整 Cookie 头)"""
+    """BUFF 登录态 → 完整 Cookie 头(可直接放入 headers["Cookie"])。
+    data/buff_cookie.txt 推荐存 Chrome 导出的完整 Cookie 头(session / csrf_token /
+    Device-Id / remember_me 等,交易接口可能校验);也兼容旧版裸 session 值。"""
     if _BUFF_COOKIE["v"]:
         return _BUFF_COOKIE["v"]
     p = os.path.join(HERE, "buff_cookie.txt")
@@ -404,16 +460,11 @@ def buff_session(cfg):
         with open(p, encoding="utf-8") as f:
             raw = f.read().strip()
     raw = raw or cfg.get("buff_cookie", "")
-    if not raw:
+    header = _buff_cookie_header(raw)
+    if not header:
         return ""
-    if "session=" in raw:
-        for part in raw.split(";"):
-            part = part.strip()
-            if part.startswith("session="):
-                raw = part.split("=", 1)[1]
-                break
-    _BUFF_COOKIE["v"] = raw
-    return raw
+    _BUFF_COOKIE["v"] = header
+    return header
 
 
 def buff_sell_order(cfg, goods_id):
@@ -424,17 +475,17 @@ def buff_sell_order(cfg, goods_id):
     if not ck:
         return None
     try:
-        r = requests.get("https://api.buff.163.com/api/market/goods/sell_order",
+        r = requests.get(f"{BUFF_API}/market/goods/sell_order",
                          params={"game": "csgo", "page_num": 1, "page_size": 20,
                                  "goods_id": goods_id},
-                         headers={"Cookie": f"session={ck}", "User-Agent": _STEAM_UA},
+                         headers={"Cookie": ck, "User-Agent": _STEAM_UA},
                          timeout=20)
         if r.status_code != 200:
             log(f"[buff] sell_order HTTP {r.status_code}: goods {goods_id}")
             return None
         d = r.json()
-        if d.get("code") not in (200, "200"):
-            log(f"[buff] 响应异常: {str(d.get('error'))[:60]}(session 可能失效,重新抓)")
+        if not _buff_ok(d):
+            log(f"[buff] 响应异常: {str(d.get('error') or d.get('msg'))[:60]}(session 可能失效,重新抓)")
             return None
         items = (d.get("data") or {}).get("items") or []
         prices = []
@@ -471,18 +522,18 @@ def buff_goods_id(cfg, market_hash_name):
     if not ck:
         return None
     try:
-        r = requests.get("https://api.buff.163.com/api/market/goods",
-                         params={"game": "csgo", "page_num": 1, "page_size": 10,
+        r = requests.get(f"{BUFF_API}/market/goods",
+                         params={"game": "csgo", "page_num": 1, "page_size": 50,
                                  "keyword": market_hash_name},
-                         headers={"Cookie": f"session={ck}", "User-Agent": _STEAM_UA},
+                         headers={"Cookie": ck, "User-Agent": _STEAM_UA},
                          timeout=20)
         time.sleep(2)  # BUFF 风控较严,统一 2s 间隔
         if r.status_code != 200:
             log(f"[buff] 搜索 HTTP {r.status_code}: {market_hash_name[:30]}")
             return None
         d = r.json()
-        if d.get("code") not in (200, "200"):
-            log(f"[buff] 搜索响应异常: {str(d.get('error'))[:60]}")
+        if not _buff_ok(d):
+            log(f"[buff] 搜索响应异常: {str(d.get('error') or d.get('msg'))[:60]}")
             return None
         for it in (d.get("data") or {}).get("items") or []:
             if it.get("market_hash_name") == market_hash_name and it.get("id"):
@@ -507,18 +558,18 @@ def buff_buy_orders(cfg, goods_id):
     if not ck:
         return None
     try:
-        r = requests.get("https://api.buff.163.com/api/market/goods/buy_order",
+        r = requests.get(f"{BUFF_API}/market/goods/buy_order",
                          params={"game": "csgo", "page_num": 1, "page_size": 5,
                                  "goods_id": goods_id},
-                         headers={"Cookie": f"session={ck}", "User-Agent": _STEAM_UA},
+                         headers={"Cookie": ck, "User-Agent": _STEAM_UA},
                          timeout=20)
         time.sleep(2)
         if r.status_code != 200:
             log(f"[buff] buy_order HTTP {r.status_code}: goods {goods_id}")
             return None
         d = r.json()
-        if d.get("code") not in (200, "200"):
-            log(f"[buff] 求购簿响应异常: {str(d.get('error'))[:60]}")
+        if not _buff_ok(d):
+            log(f"[buff] 求购簿响应异常: {str(d.get('error') or d.get('msg'))[:60]}")
             return None
         prices = []
         for i in (d.get("data") or {}).get("items") or []:
@@ -532,109 +583,159 @@ def buff_buy_orders(cfg, goods_id):
         return None
 
 
-def _steam_save_cookie(new_ck):
-    """新访问令牌落盘(保留第 2 行刷新令牌) + 更新进程内值,返回 True=发生了续期"""
-    cookie_path = os.path.join(HERE, "steam_cookie.txt")
-    _STEAM_COOKIE["v"] = new_ck
-    _STEAM_COOKIE["exp"] = _steam_decode_exp(new_ck)
-    _STEAM_COOKIE["expired"] = False
+def _buff_cookie_value(cookie_header, name):
+    for seg in (cookie_header or "").split(";"):
+        seg = seg.strip()
+        if seg.startswith(name + "="):
+            return seg.split("=", 1)[1]
+    return ""
+
+
+def _buff_trade_steamid(cfg):
+    sid = str(cfg.get("buff_steamid") or "").strip()
+    if sid:
+        return sid
     try:
-        rt = _STEAM_COOKIE.get("refresh") or ""
-        with open(cookie_path, "w", encoding="utf-8") as f:
-            f.write(new_ck + (f"\n{rt}" if rt else ""))
-        log(f"[steam] steamLoginSecure 已自动续期(新令牌 {len(new_ck)} chars)")
-        return True
+        a, _ = steam_session.load_cookies(steam_session.ROLE_TRADE)
+        return steam_session.steamid_of(a)
     except Exception:  # noqa
-        return False
+        return ""
 
 
-def steam_refresh_session():
-    """用第 2 行的长命凭证换新短效访问令牌(steamcommunity 域),按令牌形态分两路:
-    A. steamRefresh_steam(旧版,login.steampowered.com 域):两步 ajaxrefresh→settoken
-    B. .steampowered.com 长命 steamLoginSecure(2027,新版):GET /jwt/refresh 走重定向链
-    返回 True=续期成功"""
-    rt = _STEAM_COOKIE.get("refresh")
-    if not rt:
-        log("[steam] 无刷新令牌(steam_cookie.txt 第2行),无法自动续期")
-        return False
-    if not rt.startswith("25") and "ey" not in rt[:200]:
-        pass  # 形态无法可靠区分,两路都试,谁成谁算
-    # ---- 路 B:长命令牌走 /jwt/refresh 重定向链(新版机制) ----
+def _buff_post_json(cfg, path, payload, referer=None):
+    """BUFF 交易 POST(JSON + Cookie + X-CSRFToken)。返回解析后的 JSON dict。"""
+    ck = buff_session(cfg)
+    if not ck:
+        return {"code": "NoSession", "error": "BUFF cookie 未配置"}
+    headers = {
+        "Cookie": ck, "User-Agent": _STEAM_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://buff.163.com",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": referer or "https://buff.163.com/market/csgo",
+    }
+    csrf = _buff_cookie_value(ck, "csrf_token")
+    if csrf:
+        headers["X-CSRFToken"] = csrf
     try:
-        s = requests.Session()
-        s.headers.update({"User-Agent": _STEAM_UA})
-        s.cookies.set("steamLoginSecure", rt, domain=".steampowered.com")
-        r = s.get("https://login.steampowered.com/jwt/refresh?redir=https%3A%2F%2Fsteamcommunity.com",
-                  timeout=30, allow_redirects=True)
-        # 会话 cookie 里找 steamcommunity 域的新令牌
-        for c in s.cookies:
-            if c.name == "steamLoginSecure" and "steamcommunity" in (c.domain or "") \
-                    and c.value != rt:
-                return _steam_save_cookie(c.value)
-        # 兜底:重定向链终点 HTML 里可能内嵌 settoken 链接
-        m = re.search(r'https://steamcommunity\.com/login/settoken\?[^"\'\s]+', r.text or "")
-        if m:
-            s.get(m.group(0).replace("&amp;", "&"), timeout=30)
-            for c in s.cookies:
-                if c.name == "steamLoginSecure" and "steamcommunity" in (c.domain or ""):
-                    return _steam_save_cookie(c.value)
-        log(f"[steam] 路B(/jwt/refresh)未产出新令牌(状态{r.status_code})")
+        r = requests.post(f"{BUFF_API}{path}", json=payload, headers=headers, timeout=20)
+        if r.status_code != 200:
+            log(f"[buff] POST {path} HTTP {r.status_code}")
+            return {"code": f"HTTP{r.status_code}"}
+        d = r.json()
+        if not isinstance(d, dict):
+            return {"code": "BadResponse"}
+        if not _buff_ok(d):
+            log(f"[buff] POST {path} 失败: code={d.get('code')} "
+                f"err={str(d.get('error') or d.get('msg'))[:60]}")
+        return d
     except Exception as e:  # noqa
-        log(f"[steam] 会话刷新路B失败: {str(e)[:60]}")
-    # ---- 路 A:旧版两步 ajaxrefresh→settoken ----
-    b1 = "----WebKitFormBoundaryUUYP730A"
-    b2 = "----WebKitFormBoundaryUUYP730B"
-    try:
-        r1 = requests.post(
-            "https://login.steampowered.com/jwt/ajaxrefresh",
-            headers={"Content-Type": f"multipart/form-data; boundary={b1}",
-                     "Origin": "https://steamcommunity.com",
-                     "Referer": "https://steamcommunity.com/",
-                     "User-Agent": _STEAM_UA},
-            cookies={"steamRefresh_steam": rt},
-            data=(f'--{b1}\r\nContent-Disposition: form-data; name="redir"\r\n\r\n'
-                  f'https://steamcommunity.com\r\n--{b1}--\r\n'),
-            timeout=30)
-        j = r1.json()
-    except Exception as e:  # noqa
-        log(f"[steam] 会话刷新①失败: {str(e)[:60]}")
-        return False
-    if not all(k in j for k in ("steamID", "nonce", "auth")):
-        log(f"[steam] 会话刷新①响应异常: {str(j)[:100]}(刷新令牌可能已失效,需重新抓)")
-        return False
-    try:
-        r2 = requests.post(
-            "https://steamcommunity.com/login/settoken",
-            headers={"Content-Type": f"multipart/form-data; boundary={b2}",
-                     "Origin": "https://steamcommunity.com",
-                     "Referer": "https://steamcommunity.com",
-                     "User-Agent": _STEAM_UA},
-            data=(f'--{b2}\r\nContent-Disposition: form-data; name="steamID"\r\n\r\n'
-                  f'{j["steamID"]}\r\n--{b2}\r\n'
-                  f'Content-Disposition: form-data; name="nonce"\r\n\r\n'
-                  f'{j["nonce"]}\r\n--{b2}\r\n'
-                  f'Content-Disposition: form-data; name="redir"\r\n\r\n'
-                  f'{j["redir"]}\r\n--{b2}\r\n'
-                  f'Content-Disposition: form-data; name="auth"\r\n\r\n'
-                  f'{j["auth"]}\r\n--{b2}--\r\n'),
-            timeout=30)
-        sc = r2.headers.get("Set-Cookie") or ""
-        if "steamLoginSecure=" in sc:
-            new_ck = sc.split("steamLoginSecure=")[1].split(";")[0]
-            return _steam_save_cookie(new_ck)
-        log("[steam] 会话刷新②未返回新令牌")
-        return False
-    except Exception as e:  # noqa
-        log(f"[steam] 会话刷新②失败: {str(e)[:60]}")
-        return False
+        buff_trip(f"POST {path}: {str(e)[:60]}")
+        return {"code": "Error", "error": f"{type(e).__name__}: {str(e)[:80]}"}
 
 
-def steam_pricehistory(cookie, market_hash_name):
+def buff_buy_order_preview(cfg, goods_id, price, num=1, specific="", steamid=""):
+    payload = {
+        "game": "csgo", "goods_id": int(goods_id), "price": price,
+        "num": int(num), "specific": specific or "",
+        "steamid": steamid or _buff_trade_steamid(cfg),
+    }
+    return _buff_post_json(
+        cfg, "/market/buy_order/create/preview", payload,
+        referer=f"https://buff.163.com/goods/{goods_id}?from=market")
+
+
+def buff_create_buy_order(cfg, goods_id, price, num=1, specific="",
+                          password="", steamid=""):
+    """发布 BUFF 求购单(服务端校验最低价/1元倍数;默认选 preview 选中支付方式)。
+    成功 → {status:"ok", order_id, ...}; 失败 → {status:"error", stage, code, error}"""
+    steamid = steamid or _buff_trade_steamid(cfg)
+    prev = buff_buy_order_preview(cfg, goods_id, price, num, specific, steamid)
+    if not _buff_ok(prev):
+        return {"status": "error", "stage": "preview", "code": prev.get("code"),
+                "error": str(prev.get("error") or prev.get("msg") or "preview 失败")[:120]}
+    pms = (prev.get("data") or {}).get("pay_methods") or []
+    sel = next((p for p in pms if p.get("selected")), pms[0] if pms else None)
+    if not sel:
+        return {"status": "error", "stage": "preview", "error": "无可用支付方式"}
+    payload = {
+        "game": "csgo", "goods_id": int(goods_id), "price": price, "num": int(num),
+        "pay_method": sel.get("value"),
+        "passback_params": sel.get("passback_params") or "",
+        "allow_tradable_cooldown": 0, "specific": specific or "",
+        "password": password or "", "hide_non_epay": False,
+        "steamid": steamid,
+    }
+    d = _buff_post_json(cfg, "/market/buy_order/create", payload,
+                        referer=f"https://buff.163.com/goods/{goods_id}?from=market")
+    # create 响应里的 data 已是订单对象(与 preview 的 code 判定一致)
+    if not _buff_ok(d):
+        return {"status": "error", "stage": "create", "code": d.get("code"),
+                "error": str(d.get("error") or d.get("msg") or "create 失败")[:120]}
+    data = d.get("data") or {}
+    return {"status": "ok", "order_id": data.get("id") or data.get("order_id"),
+            "pay_method": sel.get("value"),
+            "frozen_amount": data.get("frozen_amount"), "data": data}
+
+
+def buff_cancel_buy_order(cfg, order_ids):
+    if isinstance(order_ids, (str, int)):
+        order_ids = [order_ids]
+    ids = [str(x) for x in order_ids if x]
+    if not ids:
+        return {"status": "error", "error": "无订单号"}
+    d = _buff_post_json(
+        cfg, "/market/buy_order/cancel", {"game": "csgo", "buy_orders": ids},
+        referer="https://buff.163.com/market/buy_order/history?game=csgo")
+    if not _buff_ok(d):
+        return {"status": "error", "code": d.get("code"),
+                "error": str(d.get("error") or d.get("msg") or "cancel 失败")[:120]}
+    return {"status": "ok", "data": d.get("data")}
+
+
+def _steam_save_cookie(new_ck, role=steam_session.ROLE_PRICE):
+    """新访问令牌落盘(保留第 2 行刷新令牌) + 更新进程内值,返回 True=发生了续期"""
+    if not new_ck:
+        return False
+    steam_session.save_access(new_ck, role=role)
+    st = _STEAM_COOKIE[role]
+    st["v"] = new_ck
+    st["exp"] = steam_session.jwt_exp(new_ck)
+    st["expired"] = False
+    log(f"[steam] steamLoginSecure 已自动续期"
+        f"(新过期 {steam_session.exp_text(new_ck)})")
+    return True
+
+
+def steam_refresh_session(cfg=None, force=True, role=steam_session.ROLE_PRICE):
+    """用第 2 行 refresh token 换新 access token(兼容旧调用)。
+    实现在 steam_session.refresh:ajaxrefresh → settoken,支持 steam_proxy。
+    返回 True=续期成功。"""
+    new_access, err = steam_session.refresh(cfg, force=force, role=role)
+    st = _STEAM_COOKIE[role]
+    if new_access:
+        st["v"] = new_access
+        st["exp"] = steam_session.jwt_exp(new_access)
+        st["expired"] = False
+        log(f"[steam] steamLoginSecure 已自动续期"
+            f"(新过期 {steam_session.exp_text(new_access)})")
+        return True
+    st["expired"] = True
+    log(f"[steam] 自动续期失败: {err or '未知错误'}")
+    return False
+
+
+def steam_pricehistory(cookie, market_hash_name, cfg=None,
+                       role=steam_session.ROLE_PRICE):
     """Steam pricehistory:返回近7日成交参考价(成交量加权均值),无数据返回 None
-    429 → 退避 60s 重试两次;302 → 刷新令牌续期一次并重试"""
+    429 → 退避 60s 重试两次;302 → 刷新令牌续期一次并重试。
+    默认使用价格观测备用账号(role=price)。"""
+    st = _STEAM_COOKIE[role]
     if cookie:  # 首次调用以显式传入为准
-        _STEAM_COOKIE["v"] = cookie
-    cookie = cookie or _STEAM_COOKIE["v"]
+        st["v"] = cookie
+    if not cookie:
+        cookie = steam_session.ensure_session(cfg, role=role)
     if not cookie:
         return None
     # 全局熔断:一次限频后本轮剩余商品直接跳过,避免每件都退避 120s 把单轮拖过任务时限
@@ -642,14 +743,17 @@ def steam_pricehistory(cookie, market_hash_name):
         return None
     url = (f"https://steamcommunity.com/market/pricehistory/"
            f"?appid=730&market_hash_name={quote(market_hash_name)}")
-    headers = {"Cookie": f"steamLoginSecure={cookie}", "User-Agent": _STEAM_UA}
+    headers = {"Accept": "application/json, text/plain, */*"}
     for attempt in range(3):
         try:
-            r = requests.get(url, timeout=30, headers=headers, allow_redirects=False)
+            r = steam_session.http_get(url, cfg=cfg, cookie=cookie,
+                                       headers=headers, follow=False, timeout=30,
+                                       role=role)
             # 续期捕获:响应携带新令牌则更新进程内值并落盘
             new_ck = r.cookies.get("steamLoginSecure")
             if new_ck and new_ck != cookie:
-                _steam_save_cookie(new_ck)
+                _steam_save_cookie(new_ck, role=role)
+                cookie = new_ck
             if r.status_code == 429:
                 # 首件撞限频:只退避一次(60s),仍限则全局熔断 5 分钟;后续商品本轮不再拉
                 log(f"[steam] 429 限频,退避 60s 重试({attempt + 1}/2): {market_hash_name[:30]}")
@@ -660,11 +764,10 @@ def steam_pricehistory(cookie, market_hash_name):
                 time.sleep(60)
                 continue
             if r.status_code == 302:
-                if attempt == 0 and steam_refresh_session():
-                    headers["Cookie"] = f"steamLoginSecure={_STEAM_COOKIE['v']}"
-                    cookie = _STEAM_COOKIE["v"]
+                if attempt == 0 and steam_refresh_session(cfg, role=role):
+                    cookie = st["v"]
                     continue  # 续期成功,重试本次请求
-                _STEAM_COOKIE["expired"] = True
+                st["expired"] = True
                 log("[steam] cookie 已失效且刷新失败,成交价列停用(需重新抓双令牌)")
                 return None
             if r.status_code != 200:
@@ -761,12 +864,7 @@ def run_once(cfg, uu, pages=8, max_verify=20, cooldown_hours=24):
             c["trend"] = {"weekly_decay": None, "spike": False, "spike_base": None}
         time.sleep(1.5)
 
-    cookie = steam_cookie(cfg)  # 成交价7:买入决策的现实退出基准
-    if cookie:
-        # 主动续期:访问令牌剩余寿命 <6h 或已过期时,用刷新令牌换新
-        if time.time() > _STEAM_COOKIE.get("exp", 0) - 6 * 3600:
-            log("[steam] 访问令牌临期/过期,尝试用刷新令牌续期...")
-            steam_refresh_session()
+    cookie = steam_cookie(cfg)  # 成交价7:买入决策的现实退出基准;steam_cookie 内按需续期
     # deal7 拉取:按比值优先,每轮限量(防 Steam 限频 429),未拉到的留空下轮再试
     if cookie:
         deal_targets = sorted(verified, key=lambda x: x["fresh_ratio"])
@@ -775,7 +873,8 @@ def run_once(cfg, uu, pages=8, max_verify=20, cooldown_hours=24):
             if i >= max_deal:
                 c["deal7"] = None
                 continue
-            c["deal7"] = steam_pricehistory(cookie if i == 0 else None, c["name"])
+            c["deal7"] = steam_pricehistory(cookie if i == 0 else None,
+                                            c["name"], cfg=cfg)
             time.sleep(5)
         for c in verified:
             c.setdefault("deal7", None)
@@ -798,17 +897,25 @@ def run_once(cfg, uu, pages=8, max_verify=20, cooldown_hours=24):
             log(f"修正口径过滤: 剔除 {before - len(kept)}/{before} 件(比值>{sig_max} 或尖峰)")
         verified = kept
     # cookie 失效且刷新也失败 → 微信推送提醒(每轮失效期只提醒一次,续期成功自动解除)
-    if cookie and _STEAM_COOKIE.get("expired") and not state.get("steam_cookie_expired"):
+    price_role = steam_session.ROLE_PRICE
+    if cookie and _STEAM_COOKIE[price_role].get("expired") \
+            and not state.get("steam_cookie_expired"):
         state["steam_cookie_expired"] = True
         try:
             from watcher_inv import notify
+            price_name = os.path.basename(steam_session.cookie_file(price_role))
             notify(cfg, "Steam 会话无法自动续期",
-                   "成交价7列已停用\n请重新抓取两个 cookie 覆盖保存到 skin-index/steam_cookie.txt:\n"
+                   f"成交价7列已停用: "
+                   f"{steam_session.last_error(price_role) or '未知错误'}\n"
+                   f"请重新抓取两个 cookie 覆盖保存到 data/{price_name}:\n"
                    "第1行=steamLoginSecure(steamcommunity域)\n"
-                   "第2行=steamRefresh_steam(login.steampowered.com域)")
+                   "第2行=steamRefresh_steam(login.steampowered.com域)\n"
+                   "或运行 python tools/probes/steam_cookie_from_chrome.py --role price\n"
+                   "   / python tools/probes/steam_qr_login.py --role price\n"
+                   "(价格观测用备用账号;交易主账号保存在 data/steam_cookie.txt)")
         except Exception:  # noqa
             pass
-    if not _STEAM_COOKIE.get("expired"):
+    if not _STEAM_COOKIE[price_role].get("expired"):
         state.pop("steam_cookie_expired", None)
     return verified
 
@@ -828,7 +935,16 @@ def main():
     cfg.setdefault("min_price", 10)
     cfg.setdefault("min_turnover", 10)
 
-    uu = UUClient(cfg["uu_token"], cfg.get("uu_device_token", ""))
+    sync_uu_token_from_chrome(cfg)
+    if not check_uu_token(cfg):
+        log("UUYP 令牌已失效/过期，收购扫描中止（请在 Chrome 重新登录 youpin898.com）")
+        return
+    try:
+        uu = UUClient(cfg["uu_token"], cfg.get("uu_device_token", ""))
+    except UUTokenExpired as e:
+        alert_uu_token_invalid(cfg, str(e))
+        log(f"UUYP 令牌失效: {str(e)[:100]}")
+        return
     cookie = steam_cookie(cfg)
     log(f"== 收购扫描开始 (pages={args.pages}, mode={args.mode}) =="
         + (" [steam成交价: 开启]" if cookie else " [steam成交价: 未配置cookie,跳过]"))
@@ -905,7 +1021,8 @@ def main():
     if cookie:
         log(f"拉取 Steam 近7日成交价({len(verified)} 件,限速约3.5s/件)...")
         for i, c in enumerate(verified):
-            c["deal7"] = steam_pricehistory(cookie if i == 0 else None, c["name"])
+            c["deal7"] = steam_pricehistory(cookie if i == 0 else None,
+                                            c["name"], cfg=cfg)
             time.sleep(3.5)
         got = sum(1 for c in verified if c.get("deal7"))
         log(f"成交价获取完成: {got}/{len(verified)}")
@@ -980,16 +1097,9 @@ def main():
             if budget and target > budget:
                 print(f"  跳过(超单品预算): {c['name'][:36]}")
                 continue
-            r = uu.call("POST", "/api/youpin/bff/trade/purchase/order/savePurchaseOrder",
-                        data={"templateId": int(c["template_id"]),
-                              "templateHashName": c["name"],
-                              "commodityName": c["cn_name"] or c["name"],
-                              "purchasePrice": target, "purchaseNum": qty,
-                              "needPaymentAmount": round(target * qty, 2),
-                              "totalAmount": round(target * qty, 2),
-                              "incrementServiceCode": [1001],
-                              "priceDifference": 0, "discountAmount": 0,
-                              "payConfirmFlag": False, "repeatOrderCancelFlag": False})
+            r = uu.publish_purchase_order(
+                int(c["template_id"]), c["name"], c["cn_name"] or c["name"],
+                target, qty)
             okc = r.get("Code") in (0, "0", 200) or r.get("code") in (0, "0", 200)
             log(f"求购单 {c['name'][:36]} @{target}: {'OK' if okc else str(r)[:80]}")
             ok_count += okc
@@ -998,4 +1108,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except UUTokenExpired as e:
+        log(f"UUYP 令牌失效，收购扫描中止: {str(e)[:100]}")
+        sys.exit(1)

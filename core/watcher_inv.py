@@ -18,11 +18,14 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta
+from urllib.parse import urlencode
 
 import requests
 
-from uu_auth import UUClient, sms_login
+import uu_auth
+from uu_auth import UUClient, sms_login, UUTokenExpired
 from paths import DATA_DIR, REPORT_DIR, LOG_DIR, CONFIG_FILE
+import steam_session
 
 HERE = DATA_DIR  # 运行时数据基准:repo/data/(cookie/state 等沿用 HERE 拼接)
 CFG = CONFIG_FILE
@@ -37,9 +40,88 @@ def load_cfg():
 
 
 def save_cfg(cfg):
-    with open(CFG, "w", encoding="utf-8") as f:
+    tmp = CFG + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, CFG)
     print(f"[cfg] 已写入 {CFG}")
+
+
+UU_TOKEN_WARN_BEFORE = 24 * 3600
+
+
+def sync_uu_token_from_chrome(cfg, profile=None):
+    """Chrome 网页重新登录 UUYP 后自动导入新 uu_token 并写回 config。"""
+    if uu_auth.sync_token_from_chrome(cfg, profile=profile,
+                                      log=lambda s: log(cfg, s)):
+        save_cfg(cfg)
+        return True
+    return False
+
+
+def _uu_alert(cfg, level, detail):
+    """UUYP 令牌告警(复用 WxPusher notify),按 token exp+level 去重。"""
+    state, state_path = load_state(cfg)
+    tok = cfg.get("uu_token") or ""
+    exp = uu_auth.token_exp(tok)
+    alert = state.get("uu_token_alert") or {}
+    if alert.get("exp") == exp and alert.get("level") == level:
+        return False
+    if level == "soon":
+        title = "UUYP 令牌即将过期"
+        content = (f"{detail}\n"
+                   "请在 Chrome 打开 https://www.youpin898.com/ 重新登录（扫码或短信），"
+                   "系统会自动导入新令牌；过期前可继续运行。")
+    else:
+        title = "UUYP 令牌已失效"
+        content = (f"{detail}\n本轮已暂停 UUYP 操作。\n"
+                   "请在 Chrome 打开 https://www.youpin898.com/ 重新登录，"
+                   "系统会自动导入新令牌。")
+    log(cfg, f"[uu] {title}: {detail}")
+    notify(cfg, title, content)
+    state["uu_token_alert"] = {"exp": exp or 0, "level": level, "ts": time.time()}
+    save_state(state_path, state)
+    return True
+
+
+def check_uu_token(cfg):
+    """检查 UUYP 令牌:剩余 <24h 提醒一次;过期/已失效返回 False(本轮停手)。"""
+    tok = cfg.get("uu_token") or ""
+    if not tok:
+        return False
+    exp = uu_auth.token_exp(tok)
+    if not exp:
+        return True  # 非 JWT 令牌交给真实调用判断
+    state, state_path = load_state(cfg)
+    alert = state.get("uu_token_alert") or {}
+    now = time.time()
+    if alert.get("exp") == exp and alert.get("level") == "invalid":
+        return False  # 服务端已判失效,等 Chrome 新令牌导入
+    if exp <= now:
+        if not (alert.get("exp") == exp and alert.get("level") == "expired"):
+            _uu_alert(cfg, "expired",
+                      f"UUYP 令牌已于 {uu_auth.token_exp_text(tok)} 过期")
+        return False
+    left = exp - now
+    if left <= UU_TOKEN_WARN_BEFORE:
+        if not (alert.get("exp") == exp and alert.get("level") in ("soon", "expired")):
+            _uu_alert(cfg, "soon",
+                      f"UUYP 令牌将于 {uu_auth.token_exp_text(tok)} 过期"
+                      f"（剩余约 {left / 3600:.1f} 小时）")
+    elif alert and alert.get("exp") != exp:
+        state.pop("uu_token_alert", None)
+        save_state(state_path, state)
+    return True
+
+
+def alert_uu_token_invalid(cfg, reason=""):
+    """接口返回 84101 时调用:告警一次并让后续轮次停手,直到 Chrome 导入新 token。"""
+    _uu_alert(cfg, "invalid", f"UUYP 接口返回令牌失效: {str(reason)[:120]}")
 
 
 def cmd_login(cfg):
@@ -110,20 +192,22 @@ def _steam_spike(steam_v, deal):
         return ""
 
 
-def steam_real_ask(market_hash_name, ttl=1800):
+def steam_real_ask(market_hash_name, ttl=1800, cfg=None):
     """Steam 官方 priceoverview 实时卖一 → float | None
     csqaq 的 steamSellPrice 是滞后快照(实测 37.86 vs 真实 35.45,差 6.8%),
-    灰色带/下架判定必须用真实值。TTL 缓存 30 分钟,失败态短缓存 5 分钟,429 退避一次"""
+    灰色带/下架判定必须用真实值。TTL 缓存 30 分钟,失败态短缓存 5 分钟,429 退避一次。
+    cfg 里的 steam_proxy 会透传给 steam_session(SOCKS 无 PySocks 时自动走 curl)。"""
     now = time.time()
     c = _STEAM_PO.get(market_hash_name)
     if c and now - c["ts"] < (ttl if c["lowest"] else 300):
         return c["lowest"]
+    url = "https://steamcommunity.com/market/priceoverview/?" + urlencode(
+        {"appid": 730, "market_hash_name": market_hash_name})
     try:
         for attempt in (1, 2):
-            r = requests.get("https://steamcommunity.com/market/priceoverview/",
-                             params={"appid": 730, "market_hash_name": market_hash_name},
-                             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                             timeout=12)
+            r = steam_session.http_get(
+                url, cfg=cfg, follow=True, timeout=12,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
             if r.status_code == 429 and attempt == 1:
                 time.sleep(15)
                 continue
@@ -469,6 +553,8 @@ def check_deliver(cfg, uu):
     state, state_path = load_state(cfg)
     try:
         orders, cancels = uu.wait_deliver_list()
+    except UUTokenExpired:
+        raise
     except Exception as e:  # noqa
         log(cfg, f"待发货检测失败: {str(e)[:80]}")
         return
@@ -480,25 +566,69 @@ def check_deliver(cfg, uu):
         grief[uid] = True
     now = time.time()
     changed = bool(new_grief)
+    notify_only = bool(cfg.get("notify_only", False))
+    # 半自动 Steam:默认非观察模式下自动接受带 offer_id 的买家报价;
+    # 显式 steam_auto_accept 可覆盖(观察模式想测试也可设 true)
+    auto_accept = bool(cfg.get("steam_auto_accept", not notify_only))
     for o in orders:
         key = "deliver_" + o["order_no"]
         rec = state.get(key)
         if not rec:
             griefer = "⚠该买家有取消前科(疑似恶意拍单) " if (
                 o.get("buyer_uid") and grief.get(o["buyer_uid"])) else ""
+            log(cfg, f"发现待发货订单: {o['name']} (订单号{o['order_no']})")
+            rec_new = {"ts": now, "name": o["name"], "urgent": False}
+            if o.get("offer_id"):
+                rec_new["offer_id"] = o["offer_id"]
+            if o.get("offer_id") and auto_accept:
+                try:
+                    from steam_trade import accept_trade_offer
+                    res = accept_trade_offer(
+                        o["offer_id"], cfg,
+                        context=(f"UUYP 订单 {o['order_no']}  {o['name']}  "
+                                 f"¥{o.get('price')}"))
+                except Exception as e:  # noqa
+                    res = {"status": "error",
+                           "error": f"{type(e).__name__}: {str(e)[:100]}"}
+                st = res.get("status")
+                rec_new["accept_status"] = st
+                if st == "accepted":
+                    log(cfg, f"已自动接受 Steam 报价 {o['offer_id']}: {o['name']}")
+                    notify(cfg, "UUYP 待发货已自动接受报价",
+                           f"{griefer}{o['name']}  ¥{o.get('price')}\n"
+                           f"订单号 {o['order_no']}\n"
+                           f"Steam 报价 {o['offer_id']} 已接受")
+                elif st == "needs_confirm":
+                    # steam_trade 已通过微信推送「待手机确认」,不再重复推送
+                    log(cfg, f"已自动接受报价 {o['offer_id']},等待 Steam 手机确认"
+                             f"({o['name']}, 订单号{o['order_no']})")
+                elif st == "needs_email_confirm":
+                    log(cfg, f"已自动接受报价 {o['offer_id']},等待邮箱确认")
+                else:
+                    err = res.get("error") or st or "未知错误"
+                    log(cfg, f"自动接受报价失败 {o['offer_id']}: {str(err)[:80]}")
+                    notify(cfg, "UUYP 待发货:Steam 自动接受失败",
+                           f"{griefer}{o['name']}  ¥{o.get('price')}\n"
+                           f"订单号 {o['order_no']}\nSteam 报价 {o['offer_id']}\n"
+                           f"自动接受失败: {str(err)[:120]}\n"
+                           "→ 请人工去 Steam 手机端接受并确认")
+                state[key] = rec_new
+                changed = True
+                continue
             if o.get("offer_id"):
                 act = f"{griefer}买家已发报价(offer {o['offer_id']}),去 Steam 手机端接受即可"
             else:
                 act = f"{griefer}无买家报价,请尽快打开 UUYP App 点击发货(超时或买家取消!)"
             msg = (f"出售订单待发货\n{o['name']}  ¥{o.get('price')}\n"
                    f"订单号 {o['order_no']}\n→ {act}")
-            log(cfg, f"发现待发货订单: {o['name']} (订单号{o['order_no']})")
             notify(cfg, "UUYP 待发货提醒", msg)
-            state[key] = {"ts": now, "name": o["name"], "urgent": False}
+            state[key] = rec_new
             changed = True
         elif not rec.get("urgent") and now - rec.get("ts", now) > 300:
+            extra = ("\n→ 报价已自动接受,请在 Steam 手机 App 确认"
+                     if rec.get("accept_status") == "needs_confirm" else "")
             msg = (f"待发货订单滞留超5分钟!\n{o['name']} 订单号{o['order_no']}\n"
-                   f"→ 请立即处理,否则可能被平台取消")
+                   f"→ 请立即处理,否则可能被平台取消{extra}")
             log(cfg, f"待发货滞留提醒: {o['name']}")
             notify(cfg, "UUYP 待发货滞留警告", msg)
             rec["urgent"] = True
@@ -705,12 +835,12 @@ def exit_check(cfg, rows, listings, state, dry, now):
             if cookie is None:
                 try:
                     from auto_buy_test import steam_cookie as _sc
-                    cookie = _sc(cfg) or ""
+                    cookie = _sc(cfg, role=steam_session.ROLE_PRICE) or ""
                 except Exception:  # noqa
                     cookie = ""
             if cookie:
                 from auto_buy_test import steam_pricehistory as _sph
-                deal7 = _sph(cookie, nm)
+                deal7 = _sph(cookie, nm, cfg=cfg, role=steam_session.ROLE_PRICE)
                 deal_calls += 1
                 time.sleep(3.5)
         if deal7 and steam_ask and steam_ask > deal7 * 1.10:
@@ -821,6 +951,8 @@ def cmd_auto(cfg, uu, rows, dry):
                 res = (own_p, others_min, sorted(own_p + other_p))
                 state[key] = {"ts": time.time(), "own": own_p,
                               "others_min": others_min, "all": res[2]}
+        except UUTokenExpired:
+            raise
         except Exception as e:  # noqa
             log(cfg, f"实时挂单簿获取失败 tid={template_id}: {str(e)[:60]}")
         time.sleep(1.5)
@@ -848,7 +980,7 @@ def cmd_auto(cfg, uu, rows, dry):
         steam_ref = steam
         if tid and (listed or r >= sat) and steam:
             # Steam 卖一实时化:csqaq 的 steamSellPrice 是滞后快照(实测差 6.8%)
-            steam_ref = steam_real_ask(row["name"]) or steam
+            steam_ref = steam_real_ask(row["name"], cfg=cfg) or steam
         if others_min is not None:
             eff_yyyp = round(others_min * (1 - undercut), 2)
             r_eff = (round(eff_yyyp * net_m / (steam_ref * bal_m), 3)
@@ -938,6 +1070,8 @@ def cmd_auto(cfg, uu, rows, dry):
             try:
                 uu.off_shelf(plans["delist"])
                 log(cfg, f"批量下架 {len(plans['delist'])} 件")
+            except UUTokenExpired:
+                raise
             except Exception as e:  # noqa
                 log(cfg, f"批量下架失败(下轮重试): {e}")
                 for cid in plans["delist"]:
@@ -950,6 +1084,8 @@ def cmd_auto(cfg, uu, rows, dry):
             try:
                 uu.change_price(plans["reprice"])
                 log(cfg, f"批量改价 {len(plans['reprice'])} 笔")
+            except UUTokenExpired:
+                raise
             except Exception as e:  # noqa
                 log(cfg, f"批量改价失败(下轮重试): {e}")
                 for sid_ in plans["reprice"]:
@@ -966,6 +1102,8 @@ def cmd_auto(cfg, uu, rows, dry):
                         state[fa] = prev_snapshot[fa]
                     else:
                         state.pop(fa, None)
+            except UUTokenExpired:
+                raise
             except Exception as e:  # noqa
                 log(cfg, f"自动上架失败(下轮重试): {e}")
                 for sid_ in plans["list"]:
@@ -977,6 +1115,8 @@ def cmd_auto(cfg, uu, rows, dry):
     # ---- Phase 2.5: 出口评估(三场地×挂/砸,只提醒不动资产;state 变更随 Phase 3 落盘) ----
     try:
         exit_check(cfg, rows, listings, state, dry, now)
+    except UUTokenExpired:
+        raise
     except Exception as e:  # noqa
         log(cfg, f"出口评估异常: {str(e)[:80]}")
 
@@ -988,13 +1128,14 @@ def cmd_auto(cfg, uu, rows, dry):
         cookie = ""
         try:
             from auto_buy_test import steam_cookie as _sc, steam_pricehistory as _sph
-            cookie = _sc(cfg)
+            cookie = _sc(cfg, role=steam_session.ROLE_PRICE)
         except Exception:  # noqa
             pass
         if cookie:
             for i, (row, _r) in enumerate(gray + delisted):
                 if row.get("deal7") is None and row.get("steam"):
-                    row["deal7"] = _sph(cookie if i == 0 else None, row["name"])
+                    row["deal7"] = _sph(cookie if i == 0 else None, row["name"],
+                                        cfg=cfg, role=steam_session.ROLE_PRICE)
                     time.sleep(3.5)
 
         lines = []
@@ -1076,24 +1217,33 @@ def cmd_auto_loop(cfg, args):
         log(cfg, f"进入常驻循环,每 {args.interval} 秒一轮 (dry_run={args.dry_run})")
     while True:
         log(cfg, f"轮次开始 (dry_run={args.dry_run})")
-        try:
-            uu, inv, prices, cn, ca = prepare(cfg, False)
-            rows = build_rows(inv, prices, (cn, ca), cfg)
-            cmd_auto(cfg, uu, rows, args.dry_run)
-            if not args.dry_run:
-                check_deliver(cfg, uu)  # 待发货订单检测+微信提醒
-                if cfg.get("buy_scan_enable", True):
-                    try:
-                        from auto_buy_test import run_once
-                        hits = run_once(cfg, uu, pages=int(cfg.get("buy_scan_pages", 8)))
-                        if hits:
-                            push_buy_hits(cfg, hits)  # 命中新标的→微信推送
-                        else:
-                            log(cfg, "收购扫描:无新命中")
-                    except Exception as e:  # noqa
-                        log(cfg, f"收购扫描异常: {str(e)[:80]}")
-        except Exception as e:  # noqa
-            log(cfg, f"轮次异常: {e}")
+        sync_uu_token_from_chrome(cfg)
+        if not check_uu_token(cfg):
+            log(cfg, "UUYP 令牌已失效，跳过本轮（请在 Chrome 重新登录 youpin898.com）")
+        else:
+            try:
+                uu, inv, prices, cn, ca = prepare(cfg, False)
+                rows = build_rows(inv, prices, (cn, ca), cfg)
+                cmd_auto(cfg, uu, rows, args.dry_run)
+                if not args.dry_run:
+                    check_deliver(cfg, uu)  # 待发货订单检测+微信提醒
+                    if cfg.get("buy_scan_enable", True):
+                        try:
+                            from auto_buy_test import run_once
+                            hits = run_once(cfg, uu, pages=int(cfg.get("buy_scan_pages", 8)))
+                            if hits:
+                                push_buy_hits(cfg, hits)  # 命中新标的→微信推送
+                            else:
+                                log(cfg, "收购扫描:无新命中")
+                        except UUTokenExpired:
+                            raise
+                        except Exception as e:  # noqa
+                            log(cfg, f"收购扫描异常: {str(e)[:80]}")
+            except UUTokenExpired as e:
+                alert_uu_token_invalid(cfg, str(e))
+                log(cfg, f"UUYP 令牌失效，本轮中止: {str(e)[:100]}")
+            except Exception as e:  # noqa
+                log(cfg, f"轮次异常: {e}")
         if not args.loop:
             log(cfg, "单轮模式结束")
             break
@@ -1121,24 +1271,37 @@ def main():
     if args.cmd == "login":
         cmd_login(cfg)
         return
-    if args.cmd == "sell":
-        uu, inv, prices, cn, ca = prepare(cfg, False)
-        cmd_sell(cfg, uu, inv, prices, cn, ca, args)
-        return
     if args.cmd == "auto":
         cmd_auto_loop(cfg, args)
         return
     if args.mock:
         cmd_run(cfg, args.dry_run or not (cfg.get("wxpusher") or {}).get("app_token"), True)
         return
+    sync_uu_token_from_chrome(cfg)
+    if args.cmd == "sell":
+        if not check_uu_token(cfg):
+            log(cfg, "UUYP 令牌已失效，暂停上架（请在 Chrome 重新登录 youpin898.com）")
+            return
+        try:
+            uu, inv, prices, cn, ca = prepare(cfg, False)
+            cmd_sell(cfg, uu, inv, prices, cn, ca, args)
+        except UUTokenExpired as e:
+            alert_uu_token_invalid(cfg, str(e))
+        return
     if not cfg.get("uu_token"):
         sys.exit("config 缺少 uu_token:先跑 `python watcher_inv.py login`")
     if not cfg.get("csqaq_token"):
         sys.exit("config 缺少 csqaq_token")
+    if not check_uu_token(cfg):
+        log(cfg, "UUYP 令牌已失效，暂停本轮（请在 Chrome 重新登录 youpin898.com）")
+        return
     push_ready = bool((cfg.get("wxpusher") or {}).get("app_token"))
     if not push_ready:
         print("[warn] 未配置 wxpusher,本次仅本地输出(等效 --dry-run)")
-    cmd_run(cfg, args.dry_run or not push_ready, False)
+    try:
+        cmd_run(cfg, args.dry_run or not push_ready, False)
+    except UUTokenExpired as e:
+        alert_uu_token_invalid(cfg, str(e))
 
 
 if __name__ == "__main__":

@@ -40,5 +40,12 @@
   "spike_tolerance": 0.05,
   "signal_filter_enable": true,
   "signal_filter_max": 0.75,
-  "spike_guard": "reprice"
+  "spike_guard": "reprice",
+  "_comment_6": "Steam 出网代理(可选):本机 Chrome 用 SOCKS5 时填 socks5h://127.0.0.1:10808;没有 PySocks 时 Steam 请求自动走系统 curl。也可用环境变量 STEAM_PROXY",
+  "_comment_7": "Steam 账号分离:data/steam_cookie.txt=交易主账号(role=trade);data/steam_cookie_price.txt=价格观测备用账号(role=price)。两文件均为两行制;价格观测文件不存在时兼容旧行为暂用主账号",
+  "_comment_8": "UUYP 网页登录 token(uu_token)约 10 天有效;在 Chrome 登录 youpin898.com 后 watcher 每轮会自动从 Chrome cookie 导入。Chrome 非默认 profile 时填 uu_chrome_profile 路径(留空=~/.config/google-chrome/Default)",
+  "_comment_9": "BUFF 登录态放 data/buff_cookie.txt:完整 Cookie 头(session/csrf_token/Device-Id/remember_me 等),可用 tools/probes/buff_cookie_from_chrome.py 从 Chrome 提取;旧版裸 session 值仍兼容",
+  "_comment_10": "Steam 半自动交易:自动接受买家报价后若 Steam 要求手机确认,会通过微信推送提醒;notify_only=true(观察模式)时默认只提醒不自动接,可用 steam_auto_accept=true 显式覆盖",
+  "uu_chrome_profile": "",
+  "steam_proxy": ""
 }
