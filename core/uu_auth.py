@@ -10,6 +10,7 @@ import base64
 import json
 import random
 import time
+import uuid
 from datetime import datetime
 
 import os
@@ -448,3 +449,108 @@ def sms_login(phone):
     if not token:
         raise RuntimeError(f"登录失败,原始返回: {r2}")
     return token, device_token
+
+
+# ---------------------------------------------------------------- 求购订单簿(真实平台价格/队列名次)
+# UUYP PC 网关的求购列表接口需要 deviceW2 下发的 uk/deviceUk 校验头(deviceUk 由 RSA+AES 信封返回)。
+# 加密流程与 Steamauto uuyoupinapi 一致:随机 16 字节 AES key,RSA PKCS1v15 加密 key,
+# body 用 AES-128-ECB/PKCS7 加密后 base64。
+_UU_PC_PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv9BDdhCDahZNFuJeesx3gzoQfD7pE0AeWiNBZlc21ph6kU9zd58X/1warV3C1VIX0vMAmhOcj5u86i+L2Lb2V68dX2Nb70MIDeW6Ibe8d0nF8D30tPsM7kaAyvxkY6ECM6RHGNhV4RrzkHmf5DeR9bybQGE0A9jcjuxszD1wsW/n19eeom7MroHqlRorp5LLNR8bSbmhTw6M/RQ/Fm3lKjKcvs1QNVyBNimrbD+ZVPE/KHSZLQ1jdF6tppvFnGxgJU9NFmxGFU0hx6cZiQHkhOQfGDFkElxgtj8gFJ1narTwYbvfe5nGSiznv/EUJSjTHxzX1TEkex0+5j4vSANt1QIDAQAB
+-----END PUBLIC KEY-----"""
+_UU_UK_CACHE = {"key": None, "uk": None, "deviceUk": None, "ts": 0.0}
+_UU_BOOK_URL = ("https://api.youpin898.com/api/youpin/bff/trade/purchase/order/"
+                "getTemplatePurchaseOrderListPC")
+
+
+def _uu_device_uk(device_token, force=False):
+    """向 /api/deviceW2 获取 PC 求购接口所需的 (uk, deviceUk);缓存 10 分钟"""
+    now = time.time()
+    if (not force and _UU_UK_CACHE.get("key") == device_token
+            and _UU_UK_CACHE.get("uk") and now - _UU_UK_CACHE.get("ts", 0) < 600):
+        return _UU_UK_CACHE["uk"], _UU_UK_CACHE["deviceUk"]
+    try:
+        from cryptography.hazmat.primitives import padding as sympad
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import padding as asympad
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except Exception:  # noqa
+        return None, None
+    key = rand(16).encode()
+    pub = serialization.load_pem_public_key(_UU_PC_PUBLIC_KEY.encode())
+    enc_aes = base64.b64encode(pub.encrypt(key, asympad.PKCS1v15())).decode()
+    padder = sympad.PKCS7(128).padder()
+    data = padder.update(json.dumps({"iud": str(uuid.uuid4())}).encode()) + padder.finalize()
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    enc_data = base64.b64encode(enc.update(data) + enc.finalize()).decode()
+    try:
+        r = requests.post("https://api.youpin898.com/api/deviceW2",
+                          json={"encryptedData": enc_data, "encryptedAesKey": enc_aes},
+                          headers={"Content-Type": "application/json"}, timeout=15)
+        if r.status_code != 200:
+            return None, None
+        dec = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        raw = dec.update(base64.b64decode(r.text)) + dec.finalize()
+        unp = sympad.PKCS7(128).unpadder()
+        obj = json.loads((unp.update(raw) + unp.finalize()).decode())
+        uk, device_uk = obj.get("u"), obj.get("deviceUk")
+        if uk and device_uk:
+            _UU_UK_CACHE.update({"key": device_token, "uk": uk,
+                                 "deviceUk": device_uk, "ts": now})
+            return uk, device_uk
+    except Exception:  # noqa
+        pass
+    return None, None
+
+
+def _uu_pc_headers(token, device_token, uk, device_uk):
+    return {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://www.youpin898.com",
+        "Referer": "https://www.youpin898.com/",
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/154.0.0.0 Safari/537.36"),
+        "App-Version": "5.26.0", "appType": "1", "platform": "pc",
+        "secret-v": "h5_v1",
+        "authorization": "Bearer " + token,
+        "deviceId": device_token, "deviceUk": device_uk, "uk": uk,
+    }
+
+
+def fetch_purchase_order_book(cfg, template_id, page_size=50, max_pages=2,
+                              timeout=20):
+    """UUYP 真实求购订单簿(价格降序/同价按平台时间优先) → list[dict] | None(失败)
+    每条含 purchaseNo/purchasePrice/surplusQuantity/userId/userName/isRankFirst 等。
+    调用方用 purchaseNo 可定位自己订单名次;page_size 默认 50 足以判断前 3 名。"""
+    cfg = cfg or {}
+    token = (cfg.get("uu_token") or "").strip()
+    if not token or not template_id:
+        return None
+    device_token = (cfg.get("uu_device_token") or "").strip() or ("a" * 32)
+    uk, device_uk = _uu_device_uk(device_token)
+    if not uk:
+        return None
+    headers = _uu_pc_headers(token, device_token, uk, device_uk)
+    out = []
+    for page in range(1, int(max_pages) + 1):
+        body = {"templateId": str(template_id), "pageIndex": page,
+                "pageSize": min(50, int(page_size)), "minAbrade": 0,
+                "maxAbrade": 1, "typeId": -1}
+        try:
+            r = requests.post(_UU_BOOK_URL, json=body, headers=headers,
+                              timeout=timeout)
+            j = r.json()
+        except Exception:  # noqa
+            return None
+        if str(j.get("code")) != "0":
+            return None
+        data = j.get("data") or {}
+        lst = data.get("purchaseOrderResponseList") or []
+        out.extend(x for x in lst if isinstance(x, dict))
+        total = int(data.get("total") or 0)
+        if not lst or len(out) >= total or len(lst) < min(50, int(page_size)):
+            break
+        time.sleep(0.3)
+    return out

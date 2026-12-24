@@ -638,81 +638,117 @@ def check_deliver(cfg, uu):
 
 
 def push_buy_hits(cfg, hits):
-    """收购扫描命中 → 微信推送对齐表格(仅新标的,冷却去重后天然增量)
-    主口径 比值(修正)=成本÷[min(成交价7,尖峰回落基准)×(1−周跌幅×持有周数)×0.8696]
-    即把预期持有期阴跌 + 尖峰回落都从退出基准扣掉,防"比值虚高最后亏损" """
+    """收购扫描命中 → 微信推送对齐表格
+    新口径:Steam现价=最近N笔成交均价;周跌=最近M周平均跌幅;
+    预测退出=现价×(1−周跌);比值=价格÷(预测退出×0.8696):
+      BUY = 卖一比值≤0.75 直接买卖一 | BID = 卖一0.75~0.85 且买一≤0.75 挂0.75求购成为买一"""
     if not hits:
         return
+    def sort_key(c):
+        for k in ("ratio_ask", "ratio_signal", "ratio"):
+            v = c.get(k)
+            if v is not None:
+                return v
+        return 9.9 + (c.get("fresh_ratio") or 0)
+    hits = sorted(hits, key=sort_key)
 
-    def r_deal(c):
-        d = c.get("deal7")
-        try:
-            return round(c["fresh_ask"] / (float(d) * 0.8696), 3) if d else None
-        except (TypeError, ZeroDivisionError, ValueError):
-            return None
-
-    for c in hits:
-        c["ratio_deal"] = r_deal(c)
-        c.setdefault("ratio_signal", c["ratio_deal"])
-        # 无信号时兜底按成交口径(旧版数据兼容)
-    # 排序按修正口径(主决策),缺失的排后面
-    hits = sorted(hits, key=lambda x: (x["ratio_signal"] if x.get("ratio_signal") is not None
-                                       else (x["ratio_deal"] if x["ratio_deal"] is not None
-                                             else x["fresh_ratio"]) + 1))
-
-    headers = ["比值(修正)", "跌/周", "比值(成交)", "场地", "求购比", "UUYP卖一", "BUFF卖一",
-               "Steam卖一", "成交价7", "毛利(修正)", "形态", "品种"]
-    aligns = ["r", "r", "r", "l", "r", "r", "r", "r", "r", "r", "l", "l"]
+    headers = ["动作", "比值(卖)", "比值(买)", "周跌", "Steam现价", "预测退出", "求购买一",
+               "卖一", "场地", "预期毛利", "形态", "品种"]
+    aligns = ["l", "r", "r", "r", "r", "r", "r", "r", "l", "r", "l", "l"]
     cells = []
-    any70, any_spike = False, False
+    any_buy, any_bid, any_spike = False, False, False
+    action_txt = {"BUY": "直接买", "BID": "挂求购", "WATCH": "观察", "REJECT": "拦截"}
     for c in hits:
-        d = c.get("deal7")
-        rs = c.get("ratio_signal")
-        rd = c["ratio_deal"]
-        # 行标记:★=修正口径<0.70 硬机会 | ⚠=>0.75 谨慎 | 尖=尖峰按回落基准估值
-        if rs is None:
-            mark = "⚠"
-        elif rs < 0.70:
-            mark, any70 = "★", True
-        elif rs > 0.75:
-            mark = "⚠"
-        else:
-            mark = ""
+        dec_d = c.get("decision") or {}
+        action = dec_d.get("action")
+        label = action_txt.get(action, "观察")
+        if action == "BUY":
+            any_buy = True
+            label = "★直接买"
+        elif action == "BID":
+            any_bid = True
+        ra = c.get("ratio_ask")
+        rb = c.get("ratio_bid")
         if c.get("spike"):
-            mark += "尖"
             any_spike = True
+            label += "·尖"
+        if c.get("snap"):
+            label += "≈"
+        dec = c.get("steam_weekly_decay")
+        now_p = c.get("steam_price_now")
         exp = c.get("exit_expected")
-        gp = round(float(exp) * 0.8696 - c["fresh_ask"], 2) if exp else None
-        venue_txt = c.get("venue", "UUYP") + ("≈" if c.get("snap") else "")
-        if c.get("qty") and c["qty"] > 1:
-            venue_txt += f"×{c['qty']}"
-        disp = c.get("cn_name") or c["name"]  # 中文名优先(csqaq name 字段)
-        ba = c.get("bid_ask")
-        dec = (c.get("trend") or {}).get("weekly_decay")
-        cls = c["curve"]["cls"] + ("·尖峰" if c.get("spike") else "")
-        cells.append([f"{rs:.3f}{mark}" if rs is not None else "-",
-                      (f"{dec:.2f}%" if dec is not None else "-"),
-                      (f"{rd:.3f}" if rd is not None else "-"),
+        ask = c.get("fresh_ask")
+        bid = c.get("bid_price")
+        bid_txt = ("-" if bid is None else
+                   f"{float(bid):.2f}" + ("≈" if c.get("bid_source") == "snapshot" else ""))
+        entry_price = (dec_d.get("order_price") if action == "BID" and dec_d.get("order_price")
+                       else ask)
+        gp = (round(float(exp) * 0.8696 - float(entry_price), 2) * int(dec_d.get("qty") or 1)
+              if exp and entry_price else None)
+        venue_txt = c.get("venue", "UUYP")
+        dqty = dec_d.get("qty") or c.get("qty") or 1
+        if dqty and dqty > 1:
+            venue_txt += f"×{dqty}"
+        disp = c.get("cn_name") or c["name"]
+        cls = (c.get("curve") or {}).get("cls", "-") + ("·尖峰" if c.get("spike") else "")
+        cells.append([label,
+                      (f"{ra:.3f}" if ra is not None else "-"),
+                      (f"{rb:.3f}" if rb is not None else "-"),
+                      (f"{dec * 100:.2f}%" if dec is not None else "-"),
+                      (f"{now_p:.2f}" if now_p else "-"),
+                      (f"{exp:.2f}" if exp else "-"),
+                      bid_txt,
+                      str(ask if ask is not None else "-"),
                       venue_txt,
-                      (f"{ba:.2f}" if ba is not None else "-"),
-                      str(c.get("yyyp_ask") or c.get("fresh_ask") or "-"),
-                      str(c.get("buff_sell") or "-"),
-                      str(c.get("steam_sell") or "-"),
-                      (f"{d:.2f}" if d else "-"),
-                      (f"+{gp:.2f}" if gp is not None else "-"),
+                      ((f"+{gp:.2f}" if gp >= 0 else f"{gp:.2f}") if gp is not None else "-"),
                       trunc(cls, 16), trunc(disp, 40)])
     tbl = "\n".join(fmt_table(headers, cells, aligns))
-    total = sum((c["fresh_ask"] or 0) * (c.get("qty") or 1) for c in hits)
-    title = "收购扫描命中" + ("【含<0.70★】" if any70 else "")
+    buys = [c for c in hits if (c.get("decision") or {}).get("action") == "BUY"]
+    bids = [c for c in hits if (c.get("decision") or {}).get("action") == "BID"]
+    watches = [c for c in hits if (c.get("decision") or {}).get("action") == "WATCH"]
+    dec_line = ""
+    if buys or bids or watches:
+        spend_buy = sum((c.get("fresh_ask") or 0) * ((c.get("decision") or {}).get("qty") or 0)
+                        for c in buys)
+        spend_bid = sum((((c.get("decision") or {}).get("order_price") or 0)
+                         * ((c.get("decision") or {}).get("qty") or 0)) for c in bids)
+        parts = []
+        if buys:
+            parts.append(f"直接买 {len(buys)} 件(¥{spend_buy:.0f})")
+        if bids:
+            parts.append(f"挂求购 {len(bids)} 件(冻资 ¥{spend_bid:.0f})")
+        if watches:
+            parts.append(f"观察 {len(watches)} 件")
+        dec_line = "\n决策引擎: " + " | ".join(parts)
+        detail = []
+        for c in buys:
+            d = c.get("decision") or {}
+            disp_c = c.get("cn_name") or c.get("name") or ""
+            detail.append(f"  直接买 {trunc(disp_c, 24)} ×{d.get('qty')} "
+                          f"@卖一{ c.get('fresh_ask') }(卖一比值 {c.get('ratio_ask')})"
+                          + (f" 预期毛利 +{d['expected_profit']:.2f}"
+                             if d.get("expected_profit") is not None else ""))
+        for c in bids:
+            d = c.get("decision") or {}
+            disp_c = c.get("cn_name") or c.get("name") or ""
+            detail.append(f"  挂求购 {trunc(disp_c, 24)} ×{d.get('qty')} "
+                          f"限价¥{d.get('order_price')}(目标折扣 {d.get('target_ratio')}; "
+                          f"当前买一 ¥{c.get('bid_price')}, 买一比值 {c.get('ratio_bid')}) → 挂单即买一")
+        if detail:
+            dec_line += "\n" + "\n".join(detail)
+    title = "收购扫描命中" + ("【含直接买★】" if any_buy else "") + ("【含挂求购】" if any_bid and not any_buy else "")
+    total = sum((c.get("fresh_ask") or 0) * (c.get("qty") or 1) for c in hits)
     text = (f"新命中 {len(hits)} 件/可买 {sum(c.get('qty') or 1 for c in hits)} 件 | 全买需 ¥{total:.0f}\n"
-            f"比值(修正)=成本÷[退出基准×(1−周跌幅×持有周数)×0.8696] 最终决策\n"
-            f"退出基准=min(成交价7,尖峰回落基准);尖=短期急涨按回落基准估值\n"
-            f"★=修正口径<0.70 优先看 | ⚠=>0.75或数据缺失 | 跌/周=180天稳健斜率\n"
-            f"求购比=Steam买一÷卖一(<0.85已过滤) | BUFF≈=快照价"
-            + ("\n本轮含尖峰标的,已按回落基准折算" if any_spike else "") + f"\n\n{tbl}")
-    log(cfg, f"收购扫描命中 {len(hits)} 件,已推送" + ("(含<0.70★)" if any70 else ""))
+            f"Steam现价=近N笔成交均价 | 周跌=近M周平均跌幅 | 预测退出=现价×(1−周跌)\n"
+            f"比值=价格÷(预测退出×0.8696) | 目标比值按单价分档(≤50元0.75,每+10元-0.01,100元0.70)\n"
+            f"卖一≤目标直接买 | 目标~目标+0.10 且买一≤目标 → 挂目标折扣求购即买一 | "
+            f"单价10~100元,单品种≤3件,≤50元同品种≤50元\n"
+            f"新品(上市不满10周)已排除 | 求购买一≈=快照兜底 | 尖=尖峰按回落基准折算"
+            + ("\n本轮含尖峰标的,已按回落基准折算" if any_spike else "")
+            + dec_line + f"\n\n{tbl}")
+    log(cfg, f"收购扫描命中 {len(hits)} 件"
+             + ("(含直接买★)" if any_buy else "") + ("(含挂求购)" if any_bid else ""))
     notify(cfg, title, text)
-
 
 def exit_check(cfg, rows, listings, state, dry, now):
     """三场地(UUYP/BUFF/Steam) × 双模式(挂卖一/丢买一) 出口比较(只提醒不动资产)
@@ -1226,19 +1262,72 @@ def cmd_auto_loop(cfg, args):
                 rows = build_rows(inv, prices, (cn, ca), cfg)
                 cmd_auto(cfg, uu, rows, args.dry_run)
                 if not args.dry_run:
+                    # 价格观测:持仓快照(按 obs_holdings_interval_min 节流)
+                    try:
+                        import price_obs
+                        nh = price_obs.record_holdings(cfg, rows)
+                        if nh:
+                            log(cfg, f"价格观测: 持仓快照 {nh} 条")
+                    except Exception as e:  # noqa
+                        log(cfg, f"价格观测(持仓)异常: {str(e)[:80]}")
                     check_deliver(cfg, uu)  # 待发货订单检测+微信提醒
+                    # 求购单复查(每轮 10 分钟):Steam 价跌导致比值不达标 → 自动撤单/提醒
+                    try:
+                        from order_monitor import monitor_purchase_orders
+                        om = monitor_purchase_orders(
+                            cfg, uu, log_fn=lambda s: log(cfg, s), notify_fn=notify)
+                        if om.get("checked"):
+                            log(cfg, f"求购复查: {om['checked']} 单(保留 {om.get('keep', 0)}"
+                                     f" / 撤单 {om.get('cancelled', 0)}"
+                                     f" / 建议 {om.get('suggest', 0)}"
+                                     f" / 跳过 {om.get('skip', 0)}"
+                                     f" / 失败 {om.get('failed', 0)}"
+                                     f" / 消失(疑似成交) {om.get('disappeared', 0)})")
+                    except UUTokenExpired:
+                        raise
+                    except Exception as e:  # noqa
+                        log(cfg, f"求购复查异常: {str(e)[:80]}")
                     if cfg.get("buy_scan_enable", True):
                         try:
                             from auto_buy_test import run_once
                             hits = run_once(cfg, uu, pages=int(cfg.get("buy_scan_pages", 8)))
                             if hits:
                                 push_buy_hits(cfg, hits)  # 命中新标的→微信推送
+                                # 自动挂 UUYP 求购单(BUY 贴卖一/BID 目标折扣价,均按0.1步长向下取整)
+                                try:
+                                    from auto_buy_test import auto_place_buy_orders
+                                    ap = auto_place_buy_orders(
+                                        cfg, uu, hits,
+                                        log_fn=lambda s: log(cfg, s), notify_fn=notify)
+                                    if ap.get("attempted") or ap.get("skipped"):
+                                        log(cfg, f"求购自动挂单: 尝试 {ap.get('attempted', 0)}"
+                                                 f" / 成功 {ap.get('placed', 0)}"
+                                                 f" / 失败 {ap.get('failed', 0)}"
+                                                 f" / 跳过 {ap.get('skipped', 0)}")
+                                except UUTokenExpired:
+                                    raise
+                                except Exception as e:  # noqa
+                                    log(cfg, f"求购自动挂单异常: {str(e)[:80]}")
                             else:
                                 log(cfg, "收购扫描:无新命中")
                         except UUTokenExpired:
                             raise
                         except Exception as e:  # noqa
                             log(cfg, f"收购扫描异常: {str(e)[:80]}")
+                    # 全池快照兜底:买侧扫描已落库时这里因节流自动跳过(零额外请求)
+                    try:
+                        import price_obs
+                        price_obs.maybe_auto(cfg, log_fn=lambda s: log(cfg, s))
+                    except Exception as e:  # noqa
+                        log(cfg, f"价格观测(快照)异常: {str(e)[:80]}")
+                    # 前瞻结果推进(到期信号 → T+7 退出收益/匹配基准)
+                    if cfg.get("decision_enable", True):
+                        try:
+                            import invest_decision
+                            invest_decision.update_forward_outcomes(
+                                cfg, log_fn=lambda s: log(cfg, s))
+                        except Exception as e:  # noqa
+                            log(cfg, f"前瞻结果更新异常: {str(e)[:80]}")
             except UUTokenExpired as e:
                 alert_uu_token_invalid(cfg, str(e))
                 log(cfg, f"UUYP 令牌失效，本轮中止: {str(e)[:100]}")
